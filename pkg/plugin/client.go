@@ -22,10 +22,10 @@ var _ backendServiceClient = (*gcloudBackendServiceClient)(nil)
 // backendServiceScope abstracts over the regional vs. global compute APIs,
 // which are separate types with slightly different method signatures. scope()
 // returns the right implementation based on whether cfg.Region is set, so the
-// Get/Update/wait paths don't each need their own region branch.
+// Get/Patch/wait paths don't each need their own region branch.
 type backendServiceScope interface {
 	get(ctx context.Context) (*compute.BackendService, error)
-	update(ctx context.Context, svc *compute.BackendService) (*compute.Operation, error)
+	patch(ctx context.Context, svc *compute.BackendService) (*compute.Operation, error)
 	waitOperation(ctx context.Context, name string) (*compute.Operation, error)
 }
 
@@ -45,8 +45,8 @@ func (s globalScope) get(ctx context.Context) (*compute.BackendService, error) {
 	return s.compute.BackendServices.Get(s.cfg.Project, s.cfg.BackendServiceName).Context(ctx).Do()
 }
 
-func (s globalScope) update(ctx context.Context, svc *compute.BackendService) (*compute.Operation, error) {
-	return s.compute.BackendServices.Update(s.cfg.Project, s.cfg.BackendServiceName, svc).Context(ctx).Do()
+func (s globalScope) patch(ctx context.Context, svc *compute.BackendService) (*compute.Operation, error) {
+	return s.compute.BackendServices.Patch(s.cfg.Project, s.cfg.BackendServiceName, svc).Context(ctx).Do()
 }
 
 func (s globalScope) waitOperation(ctx context.Context, name string) (*compute.Operation, error) {
@@ -62,8 +62,8 @@ func (s regionalScope) get(ctx context.Context) (*compute.BackendService, error)
 	return s.compute.RegionBackendServices.Get(s.cfg.Project, s.cfg.Region, s.cfg.BackendServiceName).Context(ctx).Do()
 }
 
-func (s regionalScope) update(ctx context.Context, svc *compute.BackendService) (*compute.Operation, error) {
-	return s.compute.RegionBackendServices.Update(s.cfg.Project, s.cfg.Region, s.cfg.BackendServiceName, svc).Context(ctx).Do()
+func (s regionalScope) patch(ctx context.Context, svc *compute.BackendService) (*compute.Operation, error) {
+	return s.compute.RegionBackendServices.Patch(s.cfg.Project, s.cfg.Region, s.cfg.BackendServiceName, svc).Context(ctx).Do()
 }
 
 func (s regionalScope) waitOperation(ctx context.Context, name string) (*compute.Operation, error) {
@@ -75,14 +75,22 @@ func (c *gcloudBackendServiceClient) Get(ctx context.Context, cfg *GCloudTraffic
 	return c.scope(cfg).get(ctx)
 }
 
-// Update persists the backend service back to GCP and waits for the resulting
-// operation to reach DONE. Backend service updates are asynchronous and can
-// take ~90s to reconcile (Traffic Director); waiting serializes updates so the
-// next SetWeight does not collide with an in-flight one and get a 400
-// "resourceNotReady".
+// Update persists the backends of svc to GCP and waits for the resulting
+// operation to reach DONE.
+//
+// It patches only the backends. A full update would clear every setting that
+// the v1 API does not return, such as the beta-only
+// circuitBreakers.connectTimeout.
+//
+// Backend service updates are asynchronous and can take ~90s to reconcile
+// (Traffic Director); waiting serializes updates so the next SetWeight does not
+// collide with an in-flight one and get a 400 "resourceNotReady".
 func (c *gcloudBackendServiceClient) Update(ctx context.Context, cfg *GCloudTrafficRouting, svc *compute.BackendService) error {
 	scope := c.scope(cfg)
-	op, err := scope.update(ctx, svc)
+	op, err := scope.patch(ctx, &compute.BackendService{
+		Backends:    svc.Backends,
+		Fingerprint: svc.Fingerprint,
+	})
 	if err != nil {
 		return err
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	compute "google.golang.org/api/compute/v1"
+	"google.golang.org/api/option"
 )
 
 type fakeBackendServiceClient struct {
@@ -222,6 +225,46 @@ func TestSetWeightUpdateErrorSurfaces(t *testing.T) {
 	rpcErr := r.SetWeight(newRollout(cfg), 30, nil)
 	require.NotEmpty(t, rpcErr.ErrorString)
 	assert.Contains(t, rpcErr.ErrorString, "boom")
+}
+
+func TestClientUpdatePatchesOnlyBackends(t *testing.T) {
+	for _, region := range []string{"", "us-central1"} {
+		t.Run("region="+region, func(t *testing.T) {
+			var method string
+			var body map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				method = req.Method
+				assert.NoError(t, json.NewDecoder(req.Body).Decode(&body))
+				_, _ = w.Write([]byte(`{"name": "op", "status": "DONE"}`))
+			}))
+			defer server.Close()
+
+			ctx := context.Background()
+			svc, err := compute.NewService(ctx, option.WithEndpoint(server.URL), option.WithoutAuthentication())
+			require.NoError(t, err)
+			client := &gcloudBackendServiceClient{compute: svc, log: logrus.NewEntry(logrus.New())}
+
+			cfg := testConfig()
+			cfg.Region = region
+			err = client.Update(ctx, &cfg, &compute.BackendService{
+				Name:            cfg.BackendServiceName,
+				Fingerprint:     "abc",
+				CircuitBreakers: &compute.CircuitBreakers{MaxConnections: 16},
+				Backends: []*compute.Backend{
+					{Group: "x/canary-neg", ForceSendFields: []string{"CapacityScaler"}},
+				},
+			})
+			require.NoError(t, err)
+
+			assert.Equal(t, http.MethodPatch, method)
+			assert.Equal(t, map[string]any{
+				"fingerprint": "abc",
+				"backends": []any{
+					map[string]any{"group": "x/canary-neg", "capacityScaler": 0.0},
+				},
+			}, body)
+		})
+	}
 }
 
 func TestOperationError(t *testing.T) {
